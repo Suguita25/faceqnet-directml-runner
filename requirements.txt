@@ -1,0 +1,9 @@
+tensorflow==2.11.0
+keras==2.11.0
+opencv-python
+mtcnn
+numpy
+scipy
+matplotlib
+Pillow
+h5py
