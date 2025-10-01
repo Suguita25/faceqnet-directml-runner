@@ -5,21 +5,21 @@ import numpy as np
 import cv2
 import onnxruntime as ort
 
-# ====== CAMINHOS ABSOLUTOS ======
+# ====== CAMINHOS ======
 ROOT        = Path(__file__).resolve().parent
 MODEL_PATH  = ROOT / "faceqnet_v1.onnx"
 IMG_DIR     = ROOT / "imagem_analisar"
 CROPS_DIR   = ROOT / "imagem_analisar_crops"
 
-# ====== CONFIG PADRÃO ======
+# ====== CONFIG ======
 EXTS         = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 SAVE_CROPS   = True
-SAVE_CROPS_GPU_ONLY = True   # << só salva crops no modo GPU
+SAVE_CROPS_GPU_ONLY = True
 RESIZE_TO    = (224, 224)
 FACE_MARGIN  = 0.25
 SQUARE_CROP  = True
 
-# Detector (DNN ou Haar)
+# Detector (DNN ou Haar). Se quiser voltar ao YuNet é só trocar aqui.
 DETECTOR_DEFAULT = "auto"         # "auto" | "dnn" | "haar"
 CONF_TH     = 0.65
 MIN_FACE    = 72
@@ -61,7 +61,6 @@ def clahe_bgr(bgr):
     return cv2.cvtColor(cv2.merge([l,a,b]), cv2.COLOR_LAB2BGR)
 
 def rank_boxes(boxes, W, H):
-    # boxes: (x,y,w,h,conf)
     scored = []
     icx, icy = W/2, H/2
     diag = (W**2 + H**2) ** 0.5
@@ -109,20 +108,19 @@ def detect_faces_dnn(bgr):
     out = []
     for i in range(det.shape[2]):
         conf = float(det[0,0,i,2])
-        if conf < CONF_TH:
+        if conf < CONF_TH: 
             continue
         x1 = int(det[0,0,i,3]*W); y1 = int(det[0,0,i,4]*H)
         x2 = int(det[0,0,i,5]*W); y2 = int(det[0,0,i,6]*H)
         x1,y1,x2,y2 = safe_bbox(x1,y1,x2,y2,W,H)
         w,h = x2-x1, y2-y1
-        if w<=0 or h<=0:
+        if w<=0 or h<=0: 
             continue
         if w*h < MIN_AREA_RATIO*W*H:
             continue
         out.append((x1,y1,w,h, conf))
     return rank_boxes(out, W, H)
 
-# validação do crop (anti “patch marrom”)
 def crop_is_bad(bgr_crop):
     gray = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2GRAY)
     m, s = float(np.mean(gray)), float(np.std(gray))
@@ -149,17 +147,25 @@ def preprocess_for_faceqnet(bgr):
     x = face.astype(np.float32) / 255.0
     return x[None, ...]  # [1,224,224,3]
 
-def make_session(device: str, no_fallback: bool):
+def make_session(device: str, strict_gpu: bool = True):
+    # Session options (aprimora CPU e GPU)
+    so = ort.SessionOptions()
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    # menos threads para comparação estável
+    so.intra_op_num_threads = max(1, os.cpu_count() // 2)
+    so.inter_op_num_threads = 1
+
     if device == "cpu":
         providers = ["CPUExecutionProvider"]
     elif device == "gpu":
-        providers = [("DmlExecutionProvider", {"device_id": 0})] if no_fallback \
+        # GPU estrita: só DirectML
+        providers = [("DmlExecutionProvider", {"device_id": 0})] if strict_gpu \
                     else [("DmlExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"]
     else:
         raise ValueError("device deve ser 'gpu' ou 'cpu'")
-    return ort.InferenceSession(str(MODEL_PATH), providers=providers)
+    return ort.InferenceSession(str(MODEL_PATH), sess_options=so, providers=providers)
 
-def run_mode(device_label: str, no_fallback: bool, save_outputs: bool,
+def run_mode(device_label: str, strict_gpu: bool, save_outputs: bool,
              detector: str, topk: int, crops_out: Path):
     files = [p for p in IMG_DIR.iterdir() if p.suffix.lower() in EXTS]
     files.sort(key=lambda p: p.name)
@@ -168,12 +174,11 @@ def run_mode(device_label: str, no_fallback: bool, save_outputs: bool,
     if detector == "dnn" or (detector == "auto" and DNN_PROTO.exists() and DNN_MODEL.exists()):
         use_dnn = True
 
-    sess = make_session(device_label, no_fallback=no_fallback)
+    sess = make_session(device_label, strict_gpu=strict_gpu)
 
-    # só salva crops se GPU (quando flag ativa)
     do_save_crops = SAVE_CROPS and save_outputs and (device_label == "gpu" if SAVE_CROPS_GPU_ONLY else True)
 
-    print(f"\n=== MODO: {device_label.upper()} {'(no-fallback)' if (device_label=='gpu' and no_fallback) else ''} ===")
+    print(f"\n=== MODO: {device_label.upper()} {'(GPU estrita)' if (device_label=='gpu' and strict_gpu) else ''} ===")
     print("Providers usados:", sess.get_providers())
     print("Detector:", "DNN" if use_dnn else "Haar")
     print("Crops em:", crops_out if do_save_crops else "(não salvar)")
@@ -181,8 +186,7 @@ def run_mode(device_label: str, no_fallback: bool, save_outputs: bool,
     inp_name = sess.get_inputs()[0].name
     out_name = sess.get_outputs()[0].name
 
-    # ===== nomes FIXOS (sempre sobrescrevem) =====
-    suffix = f"_{device_label}"           # _gpu ou _cpu
+    suffix = f"_{device_label}"     # _gpu / _cpu (sobrescreve sempre)
     out_csv  = ROOT / f"imagem_analisar_results{suffix}.csv"
     out_json = ROOT / f"imagem_analisar_results{suffix}.json"
 
@@ -190,6 +194,7 @@ def run_mode(device_label: str, no_fallback: bool, save_outputs: bool,
     faces_count = 0
     t_inf_total = 0.0
     t_pipe_total = 0.0
+    t_det_total  = 0.0
     saved_crops = 0
 
     # warmup
@@ -206,7 +211,8 @@ def run_mode(device_label: str, no_fallback: bool, save_outputs: bool,
         bgr = load_bgr(img_path)
         H, W = bgr.shape[:2]
 
-        # detecta (DNN → Haar → fallback)
+        # ===== detecção (medida separada)
+        td0 = time.perf_counter()
         boxes = []
         try:
             boxes = detect_faces_dnn(bgr) if use_dnn else detect_faces_haar(bgr)
@@ -216,6 +222,7 @@ def run_mode(device_label: str, no_fallback: bool, save_outputs: bool,
             boxes = detect_faces_haar(bgr) if use_dnn else []
         if not boxes:
             boxes = [(0,0,W,H,1.0)]
+        t_det_total += (time.perf_counter() - td0)
 
         used = 0
         for (x,y,w,h,c) in boxes:
@@ -230,11 +237,12 @@ def run_mode(device_label: str, no_fallback: bool, save_outputs: bool,
 
             used += 1
             if do_save_crops:
-                out_name_img = f"{img_path.stem}_face{used}{suffix}.jpg"  # sobrescreve se existir
+                out_name_img = f"{img_path.stem}_face{used}{suffix}.jpg"
                 cv2.imwrite(str(crops_out / out_name_img), crop)
                 saved_crops += 1
 
             arr = preprocess_for_faceqnet(crop)
+
             t0 = time.perf_counter()
             ypred = sess.run([out_name], {inp_name: arr})[0]
             t_inf = time.perf_counter() - t0
@@ -258,11 +266,10 @@ def run_mode(device_label: str, no_fallback: bool, save_outputs: bool,
             if used >= max(1, topk):
                 break
 
-        # fallback: avalia a imagem inteira e salva 1 crop padrão
         if used == 0:
             if do_save_crops:
                 out_name_img = f"{img_path.stem}_fallback_full{suffix}.jpg"
-                cv2.imwrite(str(crops_out / out_name_img), bgr)  # sobrescreve
+                cv2.imwrite(str(crops_out / out_name_img), bgr)
                 saved_crops += 1
             arr = preprocess_for_faceqnet(bgr)
             t0 = time.perf_counter()
@@ -281,7 +288,7 @@ def run_mode(device_label: str, no_fallback: bool, save_outputs: bool,
 
         t_pipe_total += (time.perf_counter() - t_pipe0)
 
-    # salvar resultados (modo 'w' já sobrescreve)
+    # salvar resultados
     if save_outputs:
         with out_csv.open("w", newline="", encoding="utf-8") as f:
             cols = ["filename","face_index","x","y","w","h","x1","y1","x2","y2",
@@ -295,24 +302,25 @@ def run_mode(device_label: str, no_fallback: bool, save_outputs: bool,
     imgs_count = len(files)
     ms = lambda s: 1000.0 * s
     inf_ms_mean = ms(t_inf_total / max(faces_count, 1))
+    det_ms_mean = ms(t_det_total  / max(imgs_count, 1))
     pipe_ms_mean = ms(t_pipe_total / max(imgs_count, 1))
     fps = faces_count / t_inf_total if t_inf_total > 0 else 0.0
 
     print(f"Imagens: {imgs_count} | Faces: {faces_count} | Crops salvos: {saved_crops}")
+    print(f"Tempo médio DETECÇÃO/imagem: {det_ms_mean:.2f} ms")
     print(f"Tempo médio INFERÊNCIA/face: {inf_ms_mean:.2f} ms  (~{fps:.2f} faces/s)")
     print(f"Tempo médio PIPELINE/imagem: {pipe_ms_mean:.2f} ms")
     if do_save_crops:
         print(f"Crops: {crops_out}")
 
     return {"device": device_label, "imgs": imgs_count, "faces": faces_count,
-            "inf_ms_mean": inf_ms_mean, "pipe_ms_mean": pipe_ms_mean, "faces_per_sec": fps}
+            "inf_ms_mean": inf_ms_mean, "det_ms_mean": det_ms_mean,
+            "pipe_ms_mean": pipe_ms_mean, "faces_per_sec": fps}
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", choices=["gpu","cpu","both"], default="both",
-                    help="gpu/cpu/both (default: both)")
-    ap.add_argument("--no-fallback", action="store_true",
-                    help="No modo GPU, não usar CPU como fallback (pode falhar).")
+                    help="gpu/cpu/both (default: both; roda GPU primeiro)")
     ap.add_argument("--no-save", action="store_true",
                     help="Não salvar CSV/JSON/crops (apenas benchmark).")
     ap.add_argument("--detector", choices=["auto","dnn","haar"], default=DETECTOR_DEFAULT,
@@ -326,13 +334,14 @@ def main():
     if not IMG_DIR.exists():
         raise SystemExit(f"Pasta de imagens não existe: {IMG_DIR}")
 
-    crops_out = CROPS_DIR  # pasta fixa (sem timestamp)
+    crops_out = CROPS_DIR
 
+    # GPU primeiro (estrita), depois CPU
     if args.device in ("gpu","both"):
-        run_mode("gpu", no_fallback=args.no_fallback, save_outputs=not args.no_save,
+        run_mode("gpu", strict_gpu=True,  save_outputs=not args.no_save,
                  detector=args.detector, topk=args.topk, crops_out=crops_out)
     if args.device in ("cpu","both"):
-        run_mode("cpu", no_fallback=False, save_outputs=not args.no_save,
+        run_mode("cpu", strict_gpu=False, save_outputs=not args.no_save,
                  detector=args.detector, topk=args.topk, crops_out=crops_out)
 
 if __name__ == "__main__":
